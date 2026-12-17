@@ -3,7 +3,7 @@ import * as cheerio from 'cheerio';
 import fs from 'fs';
 import { Readable } from 'stream';
 import { finished } from 'stream/promises';
-import { PDFParse } from 'pdf-parse';
+import { extractText } from 'unpdf';
 
 var fileLinks = [];
 
@@ -34,13 +34,52 @@ async function downloadFile(url, fileName) {
 
     console.log(`Download complete: ${fileName}`);
 }
-async function parseFile(url) {
 
-    const parser = new PDFParse({ url: url });
-    const result = await parser.getText();
-    return result.text;
+async function parseFile(initialUrl) {
+    let currentUrl = initialUrl;
+    const cookies = [];
+    let response;
 
+    const headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+    };
+
+    for (let i = 0; i < 5; i++) {
+        response = await fetch(currentUrl, {
+            redirect: 'manual',
+            headers: {
+                ...headers,
+                ...(cookies.length ? { Cookie: cookies.join('; ') } : {}),
+                Referer: initialUrl,
+            },
+        });
+
+        const setCookies = response.headers.getSetCookie?.() || [];
+        if (setCookies.length) {
+            cookies.push(...setCookies.map((c) => c.split(';')[0]));
+        }
+
+        if (response.status >= 300 && response.status < 400) {
+            const location = response.headers.get('location');
+            if (!location) break;
+            currentUrl = new URL(location, currentUrl).toString();
+            continue;
+        }
+
+        break;
+    }
+
+    if (!response.ok) {
+        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    }
+
+    const buffer = await response.arrayBuffer();
+    const { text } = await extractText(new Uint8Array(buffer));
+    return text;
 }
+
 function createFlexibleRegex(targetString) {
     const escaped = targetString.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const pattern = escaped
@@ -125,7 +164,17 @@ function cleanFile(txt, year, startMonth) {
 const Start = async () => {
     const url = 'https://www.pps.net/departments/nutrition-services/menus';
     console.log("Initializing axios...");
-    const { data } = await axios.get(url);
+    const headers = {
+        "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/111.0.0.0 Safari/537.36",
+    };
+
+    const { data } = await axios.get(url, {
+        headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Accept': 'application/json'
+        }
+    });
     console.log("Axios initialized");
     console.log("Initializing cheerio...");
     const $ = cheerio.load(data);
@@ -146,10 +195,10 @@ const Start = async () => {
     for (var i = 0; i < links.length; i++) {
         //console.log(links[i].label);
 
-        if (links[i].label != null && ((months.some(month => links[i].label.toLowerCase().includes(month)) && keywords.some(keyword => links[i].label.toLowerCase().includes(keyword)) && !excludes.some(exclude => links[i].label.toLowerCase().includes(exclude))) || links[i].label.includes("BreakfastAllGrades"))) {
+        if (links[i].label != null && ((months.some(month => links[i].label.toLowerCase().includes(month)) && keywords.some(keyword => links[i].label.toLowerCase().includes(keyword)) && !excludes.some(exclude => links[i].label.toLowerCase().includes(exclude))))) {
             console.log("\nParsing file: " + links[i].label);
-            const parsedFile = await parseFile("https://www.pps.net" + links[i].href);
-
+            const parsedFile = (await parseFile("https://www.pps.net" + links[i].href)).toString();
+            console.log(parsedFile);
             //console.log("File parsed (pdf -> txt) successfully");
             //console.log("\n\n----------Parsed File Start----------");
             //console.log(parsedFile);
@@ -163,7 +212,7 @@ const Start = async () => {
 
             console.log("Creating file contents...");
             if (links[i].label.toString().toLowerCase().includes("breakfast")) {
-                //fileContentsBreakfast = fileContentsBreakfast + "," + JSON.stringify(cleanFile(parsedFile.replaceAll('\n', '').replaceAll('\r', '').toString(), regexYear.exec(links[i].label)[0], match[0])).replaceAll("[", "").replaceAll("]", "");
+                fileContentsBreakfast = fileContentsBreakfast + "," + JSON.stringify(cleanFile(parsedFile.replaceAll('\n', '').replaceAll('\r', '').toString(), regexYear.exec(links[i].label)[0], match[0])).replaceAll("[", "").replaceAll("]", "");
             }
             else {
                 fileContentsLunch = fileContentsLunch + "," + JSON.stringify(cleanFile(parsedFile.replaceAll('\n', '').replaceAll('\r', '').toString(), regexYear.exec(links[i].label)[0], match[0])).replaceAll("[", "").replaceAll("]", "");
@@ -183,14 +232,14 @@ const Start = async () => {
     }
     console.log("File contents created successfully")
 
-    // console.log("Writing breakfast json...");
-    // fs.writeFile("Breakfast.json", "[" + fileContentsBreakfast.toString().replace("undefined,", "") + "]", 'utf8', (err) => {
-    //     if (err) {
-    //         console.error('Error writing to file:', err);
-    //         return;
-    //     }
-    //     console.log('File written successfully');
-    // });
+    console.log("Writing breakfast json...");
+    fs.writeFile("Breakfast.json", "[" + fileContentsBreakfast.toString().replace("undefined,", "") + "]", 'utf8', (err) => {
+        if (err) {
+            console.error('Error writing to file:', err);
+            return;
+        }
+        console.log('File written successfully');
+    });
 
     console.log("Writing lunch json...");
     fs.writeFile("Lunch.json", "[" + fileContentsLunch.toString().replace("undefined,", "") + "]", 'utf8', (err) => {
